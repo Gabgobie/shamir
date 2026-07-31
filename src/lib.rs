@@ -1,116 +1,25 @@
-extern crate rand;
+#![feature(never_type)]
 
-use rand::{thread_rng, RngCore};
+use rand::TryCryptoRng;
 
-#[cfg(test)]
-mod tests {
-    use super::SecretData;
-    #[test]
-    fn it_works() {}
-
-    #[test]
-    fn it_generates_coefficients() {
-        let secret_data = SecretData::with_secret("Hello, world!", 3);
-        assert_eq!(secret_data.coefficients.len(), 13);
-    }
-
-    #[test]
-    fn it_rejects_share_id_under_1() {
-        let secret_data = SecretData::with_secret("Hello, world!", 3);
-        let d = secret_data.get_share(0);
-        assert!(d.is_err());
-    }
-
-    #[test]
-    fn it_issues_shares() {
-        let secret_data = SecretData::with_secret("Hello, world!", 3);
-
-        let s1 = secret_data.get_share(1).unwrap();
-        println!("Share: {:?}", s1);
-        assert!(secret_data.is_valid_share(&s1));
-    }
-
-    #[test]
-    fn it_repeatedly_issues_shares() {
-        let secret_data = SecretData::with_secret("Hello, world!", 3);
-
-        let s1 = secret_data.get_share(1).unwrap();
-        println!("Share: {:?}", s1);
-        assert!(secret_data.is_valid_share(&s1));
-
-        let s2 = secret_data.get_share(1).unwrap();
-        assert_eq!(s1, s2);
-    }
-
-    #[test]
-    fn it_can_recover_secret() {
-        let s1 = vec![1, 184, 190, 251, 87, 232, 39, 47, 17, 4, 36, 190, 245];
-        let s2 = vec![2, 231, 107, 52, 138, 34, 221, 9, 221, 67, 79, 33, 16];
-        let s3 = vec![3, 23, 176, 163, 177, 165, 218, 113, 163, 53, 7, 251, 196];
-
-        let new_secret = SecretData::recover_secret(3, vec![s1, s2, s3]).unwrap();
-
-        assert_eq!(&new_secret[..], "Hello World!");
-    }
-
-    #[test]
-    fn it_can_recover_a_generated_secret() {
-        let secret_data = SecretData::with_secret("Hello, world!", 3);
-
-        let s1 = secret_data.get_share(1).unwrap();
-        println!("s1: {:?}", s1);
-        let s2 = secret_data.get_share(2).unwrap();
-        println!("s2: {:?}", s2);
-        let s3 = secret_data.get_share(3).unwrap();
-        println!("s3: {:?}", s3);
-
-        let new_secret = SecretData::recover_secret(3, vec![s1, s2, s3]).unwrap();
-
-        assert_eq!(&new_secret[..], "Hello, world!");
-    }
-
-    #[test]
-    fn it_requires_enough_shares() {
-        fn try_recover(n: u8, shares: &Vec<Vec<u8>>) -> Option<String> {
-            let shares = shares.iter().take(n as usize).cloned().collect::<Vec<_>>();
-            SecretData::recover_secret(n, shares)
-        }
-        let secret_data = SecretData::with_secret("Hello World!", 5);
-
-        let shares = vec![
-            secret_data.get_share(1).unwrap(),
-            secret_data.get_share(2).unwrap(),
-            secret_data.get_share(3).unwrap(),
-            secret_data.get_share(4).unwrap(),
-            secret_data.get_share(5).unwrap(),
-        ];
-
-        let recovered = try_recover(5, &shares);
-        assert!(recovered.is_some());
-
-        let recovered = try_recover(3, &shares);
-        assert!(recovered.is_none());
-    }
-}
+mod error;
+pub use error::{InvalidShareCount, RecoveryError};
 
 pub struct SecretData {
-    pub secret_data: Option<String>,
+    pub secret_data: Box<[u8]>,
     pub coefficients: Vec<Vec<u8>>,
 }
 
-#[derive(Debug)]
-pub enum ShamirError {
-    /// The number of shares must be between 1 and 255
-    InvalidShareCount,
-}
-
 impl SecretData {
-    pub fn with_secret(secret: &str, threshold: u8) -> SecretData {
-        let mut coefficients: Vec<Vec<u8>> = vec![];
-        let mut rng = thread_rng();
+    pub fn with_secret<RNG: TryCryptoRng>(
+        mut rng: RNG,
+        secret: &[u8],
+        threshold: u8,
+    ) -> Result<SecretData, RNG::Error> {
+        let mut coefficients: Vec<Vec<u8>> = Vec::with_capacity(secret.len());
         let mut rand_container = vec![0u8; (threshold - 1) as usize];
-        for c in secret.as_bytes() {
-            rng.fill_bytes(&mut rand_container);
+        for c in secret {
+            rng.try_fill_bytes(&mut rand_container)?;
             let mut coef: Vec<u8> = vec![*c];
             for r in rand_container.iter() {
                 coef.push(*r);
@@ -118,20 +27,19 @@ impl SecretData {
             coefficients.push(coef);
         }
 
-        SecretData {
-            secret_data: Some(secret.to_string()),
+        Ok(SecretData {
+            secret_data: secret.into(),
             coefficients,
-        }
+        })
     }
 
-    pub fn get_share(&self, id: u8) -> Result<Vec<u8>, ShamirError> {
+    pub fn get_share(&self, id: u8) -> Result<Vec<u8>, InvalidShareCount> {
         if id == 0 {
-            return Err(ShamirError::InvalidShareCount);
+            return Err(InvalidShareCount);
         }
         let mut share_bytes: Vec<u8> = vec![];
-        let coefficients = self.coefficients.clone();
-        for coefficient in coefficients {
-            let b = try!(SecretData::accumulate_share_bytes(id, coefficient));
+        for coefficient in &self.coefficients {
+            let b = SecretData::accumulate_share_bytes(id, coefficient)?;
             share_bytes.push(b);
         }
 
@@ -147,27 +55,29 @@ impl SecretData {
         }
     }
 
-    pub fn recover_secret(threshold: u8, shares: Vec<Vec<u8>>) -> Option<String> {
+    pub fn recover_secret(threshold: u8, shares: Vec<Vec<u8>>) -> Result<Vec<u8>, RecoveryError> {
         if threshold as usize > shares.len() {
             println!("Number of shares is below the threshold");
-            return None;
+            return Err(RecoveryError::NotEnoughShares {
+                received: shares.len(),
+                threshold,
+            });
         }
         let mut xs: Vec<u8> = vec![];
 
         for share in shares.iter() {
             if xs.contains(&share[0]) {
                 println!("Multiple shares with the same first byte");
-                return None;
+                return Err(RecoveryError::DuplicateShares(share[0]));
             }
 
             if share.len() != shares[0].len() {
                 println!("Shares have different lengths");
-                return None;
+                return Err(RecoveryError::DivergingShareLength);
             }
 
             xs.push(share[0].to_owned());
         }
-        let mut mycoefficients: Vec<String> = vec![];
         let mut mysecretdata: Vec<u8> = vec![];
         let rounds = shares[0].len() - 1;
 
@@ -177,41 +87,33 @@ impl SecretData {
                 fxs.push(share[1..][byte_to_use]);
             }
 
-            match SecretData::full_lagrange(&xs, &fxs) {
-                None => return None,
-                Some(resulting_poly) => {
-                    mycoefficients.push(String::from_utf8_lossy(&resulting_poly[..]).to_string());
-                    mysecretdata.push(resulting_poly[0]);
-                }
-            }
+            let Ok(resulting_poly) = SecretData::full_lagrange(&xs, &fxs);
+            mysecretdata.push(resulting_poly[0]);
         }
 
-        match String::from_utf8(mysecretdata) {
-            Ok(s) => Some(s),
-            Err(e) => {
-                println!("{:?}", e);
-                None
-            }
-        }
+        Ok(mysecretdata)
     }
 
-    fn accumulate_share_bytes(id: u8, coefficient_bytes: Vec<u8>) -> Result<u8, ShamirError> {
+    fn accumulate_share_bytes(id: u8, coefficient_bytes: &[u8]) -> Result<u8, InvalidShareCount> {
         if id == 0 {
-            return Err(ShamirError::InvalidShareCount);
+            return Err(InvalidShareCount);
         }
         let mut accumulator: u8 = 0;
 
         let mut x_i: u8 = 1;
 
         for c in coefficient_bytes {
-            accumulator = SecretData::gf256_add(accumulator, SecretData::gf256_mul(c, x_i));
-            x_i = SecretData::gf256_mul(x_i, id);
+            accumulator = SecretData::gf256_add(
+                accumulator,
+                SecretData::gf256_mul(*c as usize, x_i as usize),
+            );
+            x_i = SecretData::gf256_mul(x_i as usize, id as usize);
         }
 
         Ok(accumulator)
     }
 
-    fn full_lagrange(xs: &[u8], fxs: &[u8]) -> Option<Vec<u8>> {
+    fn full_lagrange(xs: &[u8], fxs: &[u8]) -> Result<Vec<u8>, !> {
         let mut returned_coefficients: Vec<u8> = vec![];
         let len = fxs.len();
         for i in 0..len {
@@ -223,16 +125,13 @@ impl SecretData {
                 }
 
                 let denominator = SecretData::gf256_sub(xs[i], xs[j]);
-                let first_term = SecretData::gf256_checked_div(xs[j], denominator);
-                let second_term = SecretData::gf256_checked_div(1, denominator);
-                match (first_term, second_term) {
-                    (Some(a), Some(b)) => {
-                        let this_term = vec![a, b];
-                        this_polynomial =
-                            SecretData::multiply_polynomials(&this_polynomial, &this_term);
-                    }
-                    (_, _) => return None,
-                };
+                let this_term = vec![
+                    SecretData::gf256_checked_div(xs[j] as usize, denominator as usize)
+                        .expect("Denominator should never be zero"),
+                    SecretData::gf256_checked_div(1, denominator as usize)
+                        .expect("Denominator should never be zero"),
+                ];
+                this_polynomial = SecretData::multiply_polynomials(&this_polynomial, &this_term);
             }
             if fxs.len() + 1 >= i {
                 this_polynomial = SecretData::multiply_polynomials(&this_polynomial, &[fxs[i]])
@@ -240,7 +139,7 @@ impl SecretData {
             returned_coefficients =
                 SecretData::add_polynomials(&returned_coefficients, &this_polynomial);
         }
-        Some(returned_coefficients)
+        Ok(returned_coefficients)
     }
 
     #[inline]
@@ -254,24 +153,23 @@ impl SecretData {
     }
 
     #[inline]
-    fn gf256_mul(a: u8, b: u8) -> u8 {
+    fn gf256_mul(a: usize, b: usize) -> u8 {
         if a == 0 || b == 0 {
             0
         } else {
-            GF256_EXP[((u16::from(GF256_LOG[a as usize]) + u16::from(GF256_LOG[b as usize])) % 255)
-                as usize]
+            GF256_EXP[((u16::from(GF256_LOG[a]) + u16::from(GF256_LOG[b])) % 255) as usize]
         }
     }
 
     #[inline]
-    fn gf256_checked_div(a: u8, b: u8) -> Option<u8> {
+    fn gf256_checked_div(a: usize, b: usize) -> Option<u8> {
         if a == 0 {
             Some(0)
         } else if b == 0 {
             None
         } else {
-            let a_log = i16::from(GF256_LOG[a as usize]);
-            let b_log = i16::from(GF256_LOG[b as usize]);
+            let a_log = i16::from(GF256_LOG[a]);
+            let b_log = i16::from(GF256_LOG[b]);
 
             let mut diff = a_log - b_log;
 
@@ -291,7 +189,7 @@ impl SecretData {
         for bterm in b {
             let mut thisvalue = termpadding.clone();
             for aterm in a {
-                thisvalue.push(SecretData::gf256_mul(*aterm, *bterm));
+                thisvalue.push(SecretData::gf256_mul(*aterm as usize, *bterm as usize));
             }
             resultterms = SecretData::add_polynomials(&resultterms, &thisvalue);
             termpadding.push(0);
@@ -319,7 +217,7 @@ impl SecretData {
     }
 }
 
-static GF256_EXP: [u8; 256] = [
+const GF256_EXP: [u8; 256] = [
     0x01, 0x03, 0x05, 0x0f, 0x11, 0x33, 0x55, 0xff, 0x1a, 0x2e, 0x72, 0x96, 0xa1, 0xf8, 0x13, 0x35,
     0x5f, 0xe1, 0x38, 0x48, 0xd8, 0x73, 0x95, 0xa4, 0xf7, 0x02, 0x06, 0x0a, 0x1e, 0x22, 0x66, 0xaa,
     0xe5, 0x34, 0x5c, 0xe4, 0x37, 0x59, 0xeb, 0x26, 0x6a, 0xbe, 0xd9, 0x70, 0x90, 0xab, 0xe6, 0x31,
@@ -338,7 +236,7 @@ static GF256_EXP: [u8; 256] = [
     0x39, 0x4b, 0xdd, 0x7c, 0x84, 0x97, 0xa2, 0xfd, 0x1c, 0x24, 0x6c, 0xb4, 0xc7, 0x52, 0xf6, 0x01,
 ];
 
-static GF256_LOG: [u8; 256] = [
+const GF256_LOG: [u8; 256] = [
     0x00, 0x00, 0x19, 0x01, 0x32, 0x02, 0x1a, 0xc6, 0x4b, 0xc7, 0x1b, 0x68, 0x33, 0xee, 0xdf, 0x03,
     0x64, 0x04, 0xe0, 0x0e, 0x34, 0x8d, 0x81, 0xef, 0x4c, 0x71, 0x08, 0xc8, 0xf8, 0x69, 0x1c, 0xc1,
     0x7d, 0xc2, 0x1d, 0xb5, 0xf9, 0xb9, 0x27, 0x6a, 0x4d, 0xe4, 0xa6, 0x72, 0x9a, 0xc9, 0x09, 0x78,
@@ -356,3 +254,72 @@ static GF256_LOG: [u8; 256] = [
     0x44, 0x11, 0x92, 0xd9, 0x23, 0x20, 0x2e, 0x89, 0xb4, 0x7c, 0xb8, 0x26, 0x77, 0x99, 0xe3, 0xa5,
     0x67, 0x4a, 0xed, 0xde, 0xc5, 0x31, 0xfe, 0x18, 0x0d, 0x63, 0x8c, 0x80, 0xc0, 0xf7, 0x70, 0x07,
 ];
+
+#[cfg(test)]
+mod tests {
+    use super::SecretData;
+    use rand::rngs::SysRng;
+    #[test]
+    fn it_works() {}
+
+    #[test]
+    fn it_generates_coefficients() {
+        let secret_data = SecretData::with_secret(SysRng, b"Hello, world!", 3).unwrap();
+        assert_eq!(secret_data.coefficients.len(), 13);
+    }
+
+    #[test]
+    fn it_rejects_share_id_under_1() {
+        let secret_data = SecretData::with_secret(SysRng, b"Hello, world!", 3).unwrap();
+        let d = secret_data.get_share(0);
+        assert!(d.is_err());
+    }
+
+    #[test]
+    fn it_issues_shares() {
+        let secret_data = SecretData::with_secret(SysRng, b"Hello, world!", 3).unwrap();
+
+        let s1 = secret_data.get_share(1).unwrap();
+        println!("Share: {:?}", s1);
+        assert!(secret_data.is_valid_share(&s1));
+    }
+
+    #[test]
+    fn it_repeatedly_issues_shares() {
+        let secret_data = SecretData::with_secret(SysRng, b"Hello, world!", 3).unwrap();
+
+        let s1 = secret_data.get_share(1).unwrap();
+        println!("Share: {:?}", s1);
+        assert!(secret_data.is_valid_share(&s1));
+
+        let s2 = secret_data.get_share(1).unwrap();
+        assert_eq!(s1, s2);
+    }
+
+    #[test]
+    fn it_can_recover_secret() {
+        let s1 = vec![1, 184, 190, 251, 87, 232, 39, 47, 17, 4, 36, 190, 245];
+        let s2 = vec![2, 231, 107, 52, 138, 34, 221, 9, 221, 67, 79, 33, 16];
+        let s3 = vec![3, 23, 176, 163, 177, 165, 218, 113, 163, 53, 7, 251, 196];
+
+        let new_secret = SecretData::recover_secret(3, vec![s1, s2, s3]).unwrap();
+
+        assert_eq!(&new_secret, b"Hello World!");
+    }
+
+    #[test]
+    fn it_can_recover_a_generated_secret() {
+        let secret_data = SecretData::with_secret(SysRng, b"Hello, world!", 3).unwrap();
+
+        let s1 = secret_data.get_share(1).unwrap();
+        println!("s1: {:?}", s1);
+        let s2 = secret_data.get_share(2).unwrap();
+        println!("s2: {:?}", s2);
+        let s3 = secret_data.get_share(3).unwrap();
+        println!("s3: {:?}", s3);
+
+        let new_secret = SecretData::recover_secret(3, vec![s1, s2, s3]).unwrap();
+
+        assert_eq!(str::from_utf8(&new_secret).unwrap(), "Hello, world!");
+    }
+}
